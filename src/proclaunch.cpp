@@ -2,24 +2,135 @@
 
 #ifdef _WIN32
 
-/* Windows-часть добавим на следующем шаге. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * Собирает из argv одну командную строку по правилам Windows:
+ *  - аргумент с пробелом/таб/кавычкой берётся в кавычки;
+ *  - кавычка внутри экранируется как \" ;
+ *  - обратные слеши перед кавычкой (в том числе перед закрывающей) удваиваются;
+ *  - пустой аргумент превращается в "".
+ * Результат - изменяемый буфер из malloc (CreateProcess может его менять).
+ */
+static char *build_command_line(const char *const argv[])
+{
+    /* В худшем случае символ занимает 2 позиции, плюс кавычки и пробел. */
+    size_t size = 1;
+    for (int i = 0; argv[i] != NULL; i++)
+        size += 2 * strlen(argv[i]) + 3;
+
+    char *cmd = (char *)malloc(size);
+    if (cmd == NULL)
+        return NULL;
+
+    char *p = cmd;
+    for (int i = 0; argv[i] != NULL; i++) {
+        const char *a = argv[i];
+
+        if (i > 0)
+            *p++ = ' ';
+
+        /* Простой аргумент - как есть. */
+        if (*a != '\0' && strpbrk(a, " \t\n\v\"") == NULL) {
+            size_t len = strlen(a);
+            memcpy(p, a, len);
+            p += len;
+            continue;
+        }
+
+        *p++ = '"';
+        size_t backslashes = 0;
+        for (; *a != '\0'; a++) {
+            if (*a == '\\') {
+                backslashes++;                    /* пока только считаем */
+            } else if (*a == '"') {
+                for (size_t k = 0; k < backslashes * 2 + 1; k++)
+                    *p++ = '\\';                  /* слеши удвоить + экранировать кавычку */
+                *p++ = '"';
+                backslashes = 0;
+            } else {
+                for (size_t k = 0; k < backslashes; k++)
+                    *p++ = '\\';                  /* перед обычным символом слеши как есть */
+                *p++ = *a;
+                backslashes = 0;
+            }
+        }
+        for (size_t k = 0; k < backslashes * 2; k++)
+            *p++ = '\\';                          /* слеши перед закрывающей кавычкой удвоить */
+        *p++ = '"';
+    }
+    *p = '\0';
+    return cmd;
+}
 
 int pl_start(const char *const argv[], pl_process *proc)
 {
-    (void)argv; (void)proc;
-    return -1;
+    if (argv == NULL || argv[0] == NULL || proc == NULL)
+        return -1;
+
+    char *cmd = build_command_line(argv);
+    if (cmd == NULL)
+        return -1;
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    ZeroMemory(&pi, sizeof pi);
+
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok)
+        return -1;                                /* GetLastError() == 2: файл не найден */
+
+    CloseHandle(pi.hThread);                      /* описатель потока не нужен */
+    proc->handle = (intptr_t)pi.hProcess;
+    proc->pid = (long)pi.dwProcessId;
+    return 0;
+}
+
+/* Забрать код возврата уже завершившегося процесса и закрыть описатель. */
+static int finish(pl_process *proc, int *exit_code)
+{
+    HANDLE h = (HANDLE)proc->handle;
+    DWORD code = 0;
+
+    BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    proc->handle = 0;
+    if (!ok)
+        return -1;
+
+    *exit_code = (int)code;
+    return 0;
 }
 
 int pl_wait(pl_process *proc, int *exit_code)
 {
-    (void)proc; (void)exit_code;
-    return -1;
+    if (proc == NULL || exit_code == NULL || proc->handle == 0)
+        return -1;
+
+    if (WaitForSingleObject((HANDLE)proc->handle, INFINITE) != WAIT_OBJECT_0)
+        return -1;
+
+    return finish(proc, exit_code);
 }
 
 int pl_poll(pl_process *proc, int *exit_code)
 {
-    (void)proc; (void)exit_code;
-    return -1;
+    if (proc == NULL || exit_code == NULL || proc->handle == 0)
+        return -1;
+
+    DWORD r = WaitForSingleObject((HANDLE)proc->handle, 0);
+    if (r == WAIT_TIMEOUT)
+        return 0;                                 /* ещё работает */
+    if (r != WAIT_OBJECT_0)
+        return -1;
+
+    return finish(proc, exit_code) == 0 ? 1 : -1;
 }
 
 #else /* POSIX */
